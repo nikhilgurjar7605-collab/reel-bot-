@@ -317,15 +317,21 @@ async def send_command_reply(token, message, command):
         await telegram_api(token, "sendMessage", {"chat_id": chat_id,
             "text": response or (action.capitalize() + " action completed.")})
         return
-    if action == "delete":
-        if message.get("reply_to_message"):
-            await telegram_api(token, "deleteMessage", {"chat_id": chat_id,
-                "message_id": message["reply_to_message"]["message_id"]})
-        return
-    if action == "pin":
-        if message.get("reply_to_message"):
-            await telegram_api(token, "pinChatMessage", {"chat_id": chat_id,
-                "message_id": message["reply_to_message"]["message_id"]})
+    if action in {"delete", "pin"}:
+        chat = message.get("chat", {})
+        actor = message.get("from", {})
+        target_message = message.get("reply_to_message")
+        if chat.get("type") not in {"group", "supergroup"} or not target_message:
+            await telegram_api(token, "sendMessage", {"chat_id": chat_id,
+                "text": "Use this action in a group as a reply to the target message."})
+            return
+        actor_member = await telegram_api(token, "getChatMember", {"chat_id": chat_id, "user_id": actor["id"]})
+        if actor_member.get("status") not in {"creator", "administrator"}:
+            await telegram_api(token, "sendMessage", {"chat_id": chat_id, "text": "Only group admins can use this action."})
+            return
+        method = "deleteMessage" if action == "delete" else "pinChatMessage"
+        await telegram_api(token, method, {"chat_id": chat_id,
+            "message_id": target_message["message_id"]})
         return
     if action == "api":
         result = await call_user_api(command.get("api_url", ""),
