@@ -15,7 +15,7 @@ services:
         generateValue: true
       - key: FERNET_KEY
         sync: false
-      - key: DATABASE_PATH
-        value: botforge.db
+      - key: DATA_PATH
+        value: data.json
       - key: COOKIE_SECURE
         value: "true"
