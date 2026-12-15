@@ -7,13 +7,13 @@ import html
 import base64
 import hashlib
 import secrets
-import sqlite3
 import logging
-from contextlib import contextmanager
+import threading
+from pathlib import Path
 from typing import Optional
 
 import httpx
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request, Form, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse
 from starlette.middleware.sessions import SessionMiddleware
@@ -22,11 +22,12 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("botbuilder")
 
 APP_NAME = "BotForge"
-DB_PATH = os.getenv("DATABASE_PATH", "botforge.db")
+DATA_PATH = Path(os.getenv("DATA_PATH", "data.json"))
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "")
 FERNET_KEY = os.getenv("FERNET_KEY", "")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+DATA_LOCK = threading.RLock()
 
 if not SESSION_SECRET or not FERNET_KEY or not PUBLIC_BASE_URL.startswith("https://"):
     log.warning("Set SESSION_SECRET, FERNET_KEY and an HTTPS PUBLIC_BASE_URL before production use.")
@@ -39,48 +40,72 @@ app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET or secrets.token
 COMMAND_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 ACTIONS = {"reply", "ban", "mute", "unmute"}
 
-@contextmanager
-def db():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    try:
-        yield conn
-        conn.commit()
-    finally:
-        conn.close()
+def empty_store():
+    return {"version": 1, "next_ids": {"user": 1, "bot": 1, "command": 1},
+            "users": [], "bots": [], "commands": []}
 
-def init_db():
-    with db() as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users(
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL,
-          created_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS bots(
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-          bot_username TEXT NOT NULL,
-          bot_name TEXT NOT NULL,
-          token_enc TEXT NOT NULL,
-          webhook_secret TEXT NOT NULL UNIQUE,
-          created_at INTEGER NOT NULL,
-          UNIQUE(user_id, bot_username)
-        );
-        CREATE TABLE IF NOT EXISTS commands(
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          bot_id INTEGER NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-          name TEXT NOT NULL,
-          response TEXT NOT NULL DEFAULT '',
-          action TEXT NOT NULL DEFAULT 'reply',
-          button_text TEXT NOT NULL DEFAULT '',
-          button_url TEXT NOT NULL DEFAULT '',
-          UNIQUE(bot_id, name)
-        );
-        """)
+def load_store():
+    if not DATA_PATH.exists():
+        return empty_store()
+    try:
+        data = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("users", "bots", "commands")):
+            raise ValueError("Invalid data.json structure")
+        data.setdefault("version", 1)
+        data.setdefault("next_ids", {})
+        for key in ("user", "bot", "command"):
+            data["next_ids"].setdefault(key, 1)
+        return data
+    except (OSError, json.JSONDecodeError, ValueError):
+        log.exception("Could not load JSON storage")
+        raise RuntimeError("data.json is unreadable. Refusing to overwrite it.")
+
+def save_store(data):
+    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = DATA_PATH.with_name(DATA_PATH.name + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporary, DATA_PATH)
+
+def init_storage():
+    with DATA_LOCK:
+        if not DATA_PATH.exists():
+            save_store(empty_store())
+        else:
+            load_store()
+
+def read_store():
+    with DATA_LOCK:
+        return load_store()
+
+def update_store(mutator):
+    with DATA_LOCK:
+        data = load_store()
+        result = mutator(data)
+        save_store(data)
+        return result
+
+def next_id(data, kind):
+    value = int(data["next_ids"].get(kind, 1))
+    data["next_ids"][kind] = value + 1
+    return value
+
+def find_user_by_id(uid):
+    if uid is None:
+        return None
+    data = read_store()
+    return next((dict(x) for x in data["users"] if x["id"] == int(uid)), None)
+
+def find_bot_for_user(bot_id, user_id):
+    data = read_store()
+    return next((dict(x) for x in data["bots"] if x["id"] == int(bot_id) and x["user_id"] == int(user_id)), None)
+
+def find_bot(bot_id):
+    data = read_store()
+    return next((dict(x) for x in data["bots"] if x["id"] == int(bot_id)), None)
+
+def find_command(bot_id, name):
+    data = read_store()
+    return next((dict(x) for x in data["commands"] if x["bot_id"] == int(bot_id) and x["name"] == name), None)
 
 def password_hash(password: str, salt: Optional[bytes] = None) -> str:
     salt = salt or secrets.token_bytes(16)
@@ -107,7 +132,6 @@ def decrypt_token(value: str) -> str:
     return cipher.decrypt(value.encode()).decode()
 
 def page(title: str, body: str, request: Request, status_code: int = 200) -> HTMLResponse:
-    csrf = request.session.setdefault("csrf", secrets.token_urlsafe(24))
     user = html.escape(str(request.session.get("email", "")))
     nav = ('<a href="/dashboard">Dashboard</a> <a href="/logout">Log out</a>'
            if request.session.get("uid") else '<a href="/login">Log in</a> <a href="/register">Create account</a>')
@@ -130,21 +154,19 @@ def page(title: str, body: str, request: Request, status_code: int = 200) -> HTM
     <main><div class="muted">""" + user + """</div>""" + body + """</main><footer>Each connected bot stays under its owner's account.</footer></body></html>"""
     return HTMLResponse(document, status_code=status_code)
 
+def csrf_value(request: Request):
+    return html.escape(request.session.setdefault("csrf", secrets.token_urlsafe(24)))
+
 def require_csrf(request: Request, value: str):
     expected = request.session.get("csrf", "")
     if not expected or not hmac.compare_digest(expected, value):
         raise HTTPException(403, "Invalid form session. Refresh and try again.")
 
 def current_user(request: Request):
-    uid = request.session.get("uid")
-    if not uid:
-        return None
-    with db() as c:
-        return c.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    return find_user_by_id(request.session.get("uid"))
 
 def get_bot_for_user(bot_id: int, user_id: int):
-    with db() as c:
-        return c.execute("SELECT * FROM bots WHERE id=? AND user_id=?", (bot_id, user_id)).fetchone()
+    return find_bot_for_user(bot_id, user_id)
 
 async def telegram_api(token: str, method: str, payload: dict):
     async with httpx.AsyncClient(timeout=15) as client:
@@ -161,7 +183,7 @@ def command_markup(command):
 
 @app.on_event("startup")
 def startup():
-    init_db()
+    init_storage()
 
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
@@ -169,7 +191,7 @@ async def home(request: Request):
     <p class="muted">Connect Telegram bots you own, build commands without code, and manage them from one dashboard.</p>
     <div class="row"><a class="btn" href="/register">Get started</a><a class="btn" href="/login">Sign in</a></div></section>
     <section class="panel"><h2>What you can build</h2><p>Text replies, inline buttons, and admin-checked group moderation commands such as ban, mute and unmute.</p>
-    <small>Never share a bot token with anyone. BotForge encrypts tokens at rest.</small></section>"""
+    <small>Bot tokens are encrypted at rest in JSON storage.</small></section>"""
     if request.session.get("uid"):
         return RedirectResponse("/dashboard", status_code=303)
     return page("Home", body, request)
@@ -177,7 +199,7 @@ async def home(request: Request):
 @app.get("/register", response_class=HTMLResponse)
 async def register_page(request: Request):
     body = """<section class="panel"><h1>Create account</h1><form method="post" action="/register">
-    <input type="hidden" name="csrf" value='""" + html.escape(request.session.setdefault("csrf", secrets.token_urlsafe(24))) + """'>
+    <input type="hidden" name="csrf" value='""" + csrf_value(request) + """'>
     <label>Email</label><input name="email" type="email" required maxlength="254">
     <label>Password (minimum 10 characters)</label><input name="password" type="password" minlength="10" required>
     <button>Create account</button></form></section>"""
@@ -189,12 +211,14 @@ async def register(request: Request, email: str = Form(...), password: str = For
     email = email.strip().lower()
     if len(email) > 254 or "@" not in email or len(password) < 10:
         return page("Register", "<div class='notice'>Enter a valid email and a password of at least 10 characters.</div>", request, 400)
-    try:
-        with db() as c:
-            cur = c.execute("INSERT INTO users(email,password_hash,created_at) VALUES(?,?,?)",
-                            (email, password_hash(password), int(time.time())))
-            uid = cur.lastrowid
-    except sqlite3.IntegrityError:
+    def add(data):
+        if any(x["email"] == email for x in data["users"]):
+            return None
+        uid = next_id(data, "user")
+        data["users"].append({"id": uid, "email": email, "password_hash": password_hash(password), "created_at": int(time.time())})
+        return uid
+    uid = update_store(add)
+    if uid is None:
         return page("Register", "<div class='notice'>That email already has an account. Please log in.</div>", request, 409)
     request.session.clear()
     request.session.update({"uid": uid, "email": email, "csrf": secrets.token_urlsafe(24)})
@@ -202,17 +226,16 @@ async def register(request: Request, email: str = Form(...), password: str = For
 
 @app.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request):
-    csrf = html.escape(request.session.setdefault("csrf", secrets.token_urlsafe(24)))
     body = """<section class="panel"><h1>Welcome back</h1><form method="post" action="/login">
-    <input type="hidden" name="csrf" value='""" + csrf + """'><label>Email</label><input name="email" type="email" required>
+    <input type="hidden" name="csrf" value='""" + csrf_value(request) + """'><label>Email</label><input name="email" type="email" required>
     <label>Password</label><input name="password" type="password" required><button>Log in</button></form></section>"""
     return page("Login", body, request)
 
 @app.post("/login")
 async def login(request: Request, email: str = Form(...), password: str = Form(...), csrf: str = Form(...)):
     require_csrf(request, csrf)
-    with db() as c:
-        user = c.execute("SELECT * FROM users WHERE email=?", (email.strip().lower(),)).fetchone()
+    data = read_store()
+    user = next((x for x in data["users"] if x["email"] == email.strip().lower()), None)
     if not user or not password_matches(password, user["password_hash"]):
         return page("Login", "<div class='notice'>Email or password is incorrect.</div>", request, 401)
     request.session.clear()
@@ -229,14 +252,13 @@ async def dashboard(request: Request):
     user = current_user(request)
     if not user:
         return RedirectResponse("/login", status_code=303)
-    csrf = html.escape(request.session.setdefault("csrf", secrets.token_urlsafe(24)))
-    with db() as c:
-        bots = c.execute("SELECT * FROM bots WHERE user_id=? ORDER BY id DESC", (user["id"],)).fetchall()
+    csrf = csrf_value(request)
+    data = read_store()
+    bots = [x for x in data["bots"] if x["user_id"] == user["id"]]
     items = ""
-    for bot in bots:
+    for bot in sorted(bots, key=lambda x: x["id"], reverse=True):
+        count = sum(1 for cmd in data["commands"] if cmd["bot_id"] == bot["id"])
         bid = bot["id"]
-        with db() as c:
-            count = c.execute("SELECT COUNT(*) FROM commands WHERE bot_id=?", (bid,)).fetchone()[0]
         items += "<div class='item'><b>@" + html.escape(bot["bot_username"]) + "</b> · " + html.escape(bot["bot_name"]) + " · " + str(count) + " commands<br><a href='/bots/" + str(bid) + "'>Manage commands</a> <form class='inline' method='post' action='/bots/" + str(bid) + "/delete'><input type='hidden' name='csrf' value='" + csrf + "'><button class='danger'>Remove bot</button></form></div>"
     if not items:
         items = "<p class='muted'>No bots connected yet.</p>"
@@ -263,16 +285,21 @@ async def connect_bot(request: Request, token: str = Form(...), csrf: str = Form
             raise ValueError("Telegram did not return a bot username.")
         secret = secrets.token_urlsafe(32)
         encrypted = encrypt_token(token)
-        with db() as c:
-            c.execute("INSERT INTO bots(user_id,bot_username,bot_name,token_enc,webhook_secret,created_at) VALUES(?,?,?,?,?,?)",
-                      (user["id"], username, info.get("first_name", username), encrypted, secret, int(time.time())))
-            bot_id = c.execute("SELECT last_insert_rowid()").fetchone()[0]
+        def add_bot(data):
+            if any(x["user_id"] == user["id"] and x["bot_username"].lower() == username.lower() for x in data["bots"]):
+                return None
+            bot_id = next_id(data, "bot")
+            data["bots"].append({"id": bot_id, "user_id": user["id"], "bot_username": username,
+                "bot_name": info.get("first_name", username), "token_enc": encrypted,
+                "webhook_secret": secret, "created_at": int(time.time())})
+            return bot_id
+        bot_id = update_store(add_bot)
+        if bot_id is None:
+            return page("Connect bot", "<div class='notice'>You have already connected this bot.</div>", request, 409)
         webhook_url = PUBLIC_BASE_URL + "/webhook/" + str(bot_id)
         await telegram_api(token, "setWebhook", {"url": webhook_url, "secret_token": secret,
                                                  "allowed_updates": ["message"]})
         return RedirectResponse("/bots/" + str(bot_id), status_code=303)
-    except sqlite3.IntegrityError:
-        return page("Connect bot", "<div class='notice'>You have already connected this bot.</div>", request, 409)
     except Exception as exc:
         log.warning("Bot connection failed: %s", type(exc).__name__)
         return page("Connect bot", "<div class='notice'>Could not connect this bot. Check the token and PUBLIC_BASE_URL, then try again.</div>", request, 400)
@@ -285,9 +312,9 @@ async def bot_page(bot_id: int, request: Request):
     bot = get_bot_for_user(bot_id, user["id"])
     if not bot:
         raise HTTPException(404, "Bot not found")
-    csrf = html.escape(request.session.setdefault("csrf", secrets.token_urlsafe(24)))
-    with db() as c:
-        commands = c.execute("SELECT * FROM commands WHERE bot_id=? ORDER BY name", (bot_id,)).fetchall()
+    csrf = csrf_value(request)
+    data = read_store()
+    commands = sorted([x for x in data["commands"] if x["bot_id"] == bot_id], key=lambda x: x["name"])
     rows = ""
     for cmd in commands:
         rows += "<div class='item'><b>/" + html.escape(cmd["name"]) + "</b> · " + html.escape(cmd["action"]) + "<p>" + html.escape(cmd["response"][:300]) + "</p><form method='post' action='/bots/" + str(bot_id) + "/commands/" + str(cmd["id"]) + "/delete'><input type='hidden' name='csrf' value='" + csrf + "'><button class='danger'>Delete</button></form></div>"
@@ -314,8 +341,7 @@ async def save_command(bot_id: int, request: Request, name: str = Form(...), res
     require_csrf(request, csrf)
     if not get_bot_for_user(bot_id, user["id"]):
         raise HTTPException(404, "Bot not found")
-    name = name.strip().lower().lstrip("/")
-    action = action.strip().lower()
+    name, action = name.strip().lower().lstrip("/"), action.strip().lower()
     button_text, button_url = button_text.strip(), button_url.strip()
     if not COMMAND_RE.fullmatch(name) or action not in ACTIONS:
         raise HTTPException(400, "Invalid command name or action")
@@ -327,12 +353,15 @@ async def save_command(bot_id: int, request: Request, name: str = Form(...), res
         raise HTTPException(400, "Buttons must use HTTPS URLs")
     if action == "reply" and not response and not button_url:
         raise HTTPException(400, "A reply command needs text or a button")
-    with db() as c:
-        c.execute("""INSERT INTO commands(bot_id,name,response,action,button_text,button_url)
-                     VALUES(?,?,?,?,?,?) ON CONFLICT(bot_id,name) DO UPDATE SET
-                     response=excluded.response,action=excluded.action,
-                     button_text=excluded.button_text,button_url=excluded.button_url""",
-                  (bot_id, name, response, action, button_text, button_url))
+    def upsert(data):
+        existing = next((x for x in data["commands"] if x["bot_id"] == bot_id and x["name"] == name), None)
+        values = {"response": response, "action": action, "button_text": button_text, "button_url": button_url}
+        if existing:
+            existing.update(values)
+        else:
+            values.update({"id": next_id(data, "command"), "bot_id": bot_id, "name": name})
+            data["commands"].append(values)
+    update_store(upsert)
     return RedirectResponse("/bots/" + str(bot_id), status_code=303)
 
 @app.post("/bots/{bot_id}/commands/{command_id}/delete")
@@ -341,9 +370,10 @@ async def delete_command(bot_id: int, command_id: int, request: Request, csrf: s
     if not user:
         return RedirectResponse("/login", status_code=303)
     require_csrf(request, csrf)
-    with db() as c:
-        c.execute("DELETE FROM commands WHERE id=? AND bot_id IN (SELECT id FROM bots WHERE id=? AND user_id=?)",
-                  (command_id, bot_id, user["id"]))
+    if not get_bot_for_user(bot_id, user["id"]):
+        raise HTTPException(404, "Bot not found")
+    update_store(lambda data: data.update(commands=[x for x in data["commands"]
+        if not (x["id"] == command_id and x["bot_id"] == bot_id)]))
     return RedirectResponse("/bots/" + str(bot_id), status_code=303)
 
 @app.post("/bots/{bot_id}/delete")
@@ -358,8 +388,10 @@ async def remove_bot(bot_id: int, request: Request, csrf: str = Form(...)):
             await telegram_api(decrypt_token(bot["token_enc"]), "deleteWebhook", {"drop_pending_updates": True})
         except Exception:
             pass
-        with db() as c:
-            c.execute("DELETE FROM bots WHERE id=? AND user_id=?", (bot_id, user["id"]))
+        def remove(data):
+            data["bots"] = [x for x in data["bots"] if not (x["id"] == bot_id and x["user_id"] == user["id"])]
+            data["commands"] = [x for x in data["commands"] if x["bot_id"] != bot_id]
+        update_store(remove)
     return RedirectResponse("/dashboard", status_code=303)
 
 async def is_group_admin(token: str, chat_id: int, user_id: int) -> bool:
@@ -368,8 +400,7 @@ async def is_group_admin(token: str, chat_id: int, user_id: int) -> bool:
 
 @app.post("/webhook/{bot_id}")
 async def telegram_webhook(bot_id: int, request: Request):
-    with db() as c:
-        bot = c.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
+    bot = find_bot(bot_id)
     if not bot:
         raise HTTPException(404, "Unknown bot")
     supplied = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
@@ -378,21 +409,17 @@ async def telegram_webhook(bot_id: int, request: Request):
     update = await request.json()
     message = update.get("message") or {}
     text_value = message.get("text") or ""
-    chat = message.get("chat") or {}
-    sender = message.get("from") or {}
+    chat, sender = message.get("chat") or {}, message.get("from") or {}
     if not text_value.startswith("/") or not chat.get("id"):
         return {"ok": True}
     match = re.match(r"^/([a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s|$)", text_value)
     if not match:
         return {"ok": True}
-    name = match.group(1).lower()
-    with db() as c:
-        command = c.execute("SELECT * FROM commands WHERE bot_id=? AND name=?", (bot_id, name)).fetchone()
+    command = find_command(bot_id, match.group(1).lower())
     if not command:
         return {"ok": True}
     try:
-        token = decrypt_token(bot["token_enc"])
-        action = command["action"]
+        token, action = decrypt_token(bot["token_enc"]), command["action"]
         if action == "reply":
             payload = {"chat_id": chat["id"], "text": command["response"] or " "}
             markup = command_markup(command)
@@ -423,15 +450,15 @@ async def telegram_webhook(bot_id: int, request: Request):
                                     "can_send_photos": True, "can_send_videos": True, "can_send_video_notes": True,
                                     "can_send_voice_notes": True, "can_send_polls": True, "can_send_other_messages": True,
                                     "can_add_web_page_previews": True}})
-            confirmation = command["response"] or (action.capitalize() + " action completed.")
-            await telegram_api(token, "sendMessage", {"chat_id": chat["id"], "text": confirmation})
+            await telegram_api(token, "sendMessage", {"chat_id": chat["id"],
+                "text": command["response"] or (action.capitalize() + " action completed.")})
     except Exception as exc:
         log.warning("Webhook action failed for bot %s: %s", bot_id, type(exc).__name__)
     return {"ok": True}
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "service": APP_NAME}
+    return {"status": "ok", "service": APP_NAME, "storage": "json"}
 
 @app.get("/robots.txt")
 async def robots():
