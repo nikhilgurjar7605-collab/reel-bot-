@@ -1,69 +1,66 @@
-# BotForge — Multi-user Telegram Bot Builder
+# BotForge — Universal Telegram Bot Builder
 
-BotForge lets multiple users connect Telegram bots they own and configure commands from a web dashboard. Each account's bot tokens and command definitions are isolated.
+BotForge is a multi-user web platform: each account connects its own Telegram bot token from @BotFather and builds commands for that bot. Bot tokens are encrypted at rest and each bot receives its own webhook.
 
-## Current features
+## Included in this version
 
 - Account registration and login.
-- Connect a bot using its BotFather token; the token is verified with Telegram `getMe`.
-- Store all accounts, bots and command configurations in `data.json`.
-- Encrypt bot tokens at rest with Fernet before writing them to JSON.
-- Atomic JSON writes using a temporary file and replace.
-- Register a separate Telegram webhook for each connected bot.
-- Create/update/delete text commands and optional HTTPS inline buttons.
-- Configure `ban`, `mute`, and `unmute` commands with group-admin checks.
-- Health endpoint at `/health`.
-
-## JSON storage notes
-
-The application creates `data.json` automatically on first startup. Its structure contains `users`, `bots`, `commands`, and ID counters. Passwords are stored as salted scrypt hashes; bot tokens are encrypted and are not stored as plaintext.
-
-**Important:** JSON storage is intended for development or a small, single-instance deployment. Do not run multiple application workers or multiple service instances against the same JSON file. The in-process lock does not coordinate writes across processes. For a public multi-user production service, use a persistent disk and backups; for larger traffic or multiple instances, migrate to a database.
-
-A free hosting filesystem may be erased during restart or redeploy. If deploying on Render, use persistent storage mounted to the service and set `DATA_PATH` to a file on that mount. Keep the encryption key backed up separately.
+- Connect and verify a user's own bot with Telegram getMe.
+- JSON file storage in data.json, with atomic replacement writes.
+- Fernet encryption for connected bot tokens; scrypt password hashes.
+- Independent per-bot webhooks authenticated with Telegram's secret-token header.
+- No-code command builder: text, photo, video, document, multiple HTTPS inline buttons.
+- Group actions: ban, mute, unmute, delete a replied-to message, and pin a replied-to message.
+- HTTPS API actions using GET or POST with a JSON body; private/local network destinations are blocked.
+- Recurring scheduled messages with a minimum five-minute interval.
+- Dashboard, bot/command/job deletion, and health endpoint.
 
 ## Run locally
 
-Requires Python 3.11+.
+Python 3.11 or newer is recommended.
 
-```bash
-python -m venv .venv
-# Windows: .venv\\Scripts\\activate
-# macOS/Linux: source .venv/bin/activate
-pip install -r requirements.txt
-```
+Install dependencies:
 
-Generate secrets:
+    pip install -r requirements.txt
 
-```bash
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-python -c "import secrets; print(secrets.token_urlsafe(48))"
-```
+Generate a Fernet encryption key:
 
-Set environment variables before starting. `PUBLIC_BASE_URL` must be a publicly reachable HTTPS URL for Telegram webhooks.
+    python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 
-```bash
-uvicorn app:app --reload --port 8000
-```
+Generate a session secret:
 
-Open `http://127.0.0.1:8000` to register and connect a bot from @BotFather.
+    python -c "import secrets; print(secrets.token_urlsafe(48))"
 
-## Deploy on Render
+Set these environment variables before launch:
 
-1. Create a Blueprint instance from this repository and review `render.yaml`.
-2. Set `PUBLIC_BASE_URL` to the final HTTPS service URL.
-3. Generate and set `FERNET_KEY`. Back it up securely; losing it makes saved bot tokens unrecoverable.
-4. Set `DATA_PATH` to `/var/data/data.json` after attaching a persistent disk mounted at `/var/data`.
-5. Do not use the free ephemeral filesystem for user data. Keep one application instance and one worker when using JSON storage.
-6. Test registration, bot connection, command replies and persistence after a restart.
+- PUBLIC_BASE_URL: publicly reachable HTTPS URL of this service. Telegram webhooks cannot call localhost.
+- SESSION_SECRET: long random session-signing secret.
+- FERNET_KEY: generated Fernet key. Back it up securely; losing it makes stored bot tokens unrecoverable.
+- DATA_PATH: path to the JSON data file. Defaults to data.json.
+- COOKIE_SECURE: true in production HTTPS; set false only for local HTTP development.
 
-## Security notes
+Start the server:
 
-- Passwords use salted scrypt hashes.
-- Bot tokens are encrypted at rest and never rendered back into the dashboard.
-- Webhook requests are checked against Telegram's per-bot secret-token header.
-- Dashboard operations check bot ownership.
-- Moderation commands check the invoking user's group-admin status and require a replied-to target.
-- Keep `SESSION_SECRET` and `FERNET_KEY` outside source control.
-- Add rate limiting, email verification, password reset, audit logs, backups and security review before public launch.
-- API integrations and arbitrary user-defined code are not enabled. Never execute Python or shell code supplied by dashboard users.
+    uvicorn app:app --host 0.0.0.0 --port 8000
+
+Open the local address in a browser, register, then paste a bot token created with @BotFather. For local webhook testing, expose the server through an HTTPS tunnel and set PUBLIC_BASE_URL to that HTTPS address.
+
+## Deploy
+
+The Render blueprint is a starter configuration. Set PUBLIC_BASE_URL to the deployed HTTPS URL and FERNET_KEY to a generated key. For durable user data, attach persistent storage and set DATA_PATH to a file on its mount. Do not assume the free ephemeral filesystem preserves data across restarts or deploys.
+
+Run exactly one application instance and one worker with JSON storage. The in-process lock protects writes within one process only; multiple instances/workers can overwrite one another. For a larger public service, move storage to a transactional database or implement a cross-process locking strategy.
+
+## Command setup
+
+- Text: enter a reply.
+- Photo/video/document: enter a Telegram file_id or a public HTTPS media URL; optional caption supported.
+- Buttons: add one per line in the form: Button label | https://example.com
+- Moderation: the command sender must be a group administrator; use moderation commands as a reply to the target message. The bot itself must have the required admin rights.
+- Delete/pin: use the command as a reply to the target message; the bot needs the relevant permission.
+- API: configure an HTTPS endpoint and GET or POST JSON. Only public HTTPS destinations are allowed; redirects are disabled. Do not put private credentials or sensitive data into URLs or request bodies unless you understand the endpoint's security.
+- Automation: enter a numeric chat ID and message; the bot must be a member of that chat.
+
+## Production-readiness limitations
+
+This is a functional MVP, not yet a hardened commercial SaaS. It does not yet include email verification, password reset, billing, user quotas, audit history, media uploads, API authentication-secret management, distributed scheduling, cross-process JSON locking, or a formal security audit. Add rate limits, backups, monitoring, abuse controls and persistent storage before inviting the public. Do not execute arbitrary Python, shell commands or user-supplied code.
