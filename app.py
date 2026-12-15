@@ -382,7 +382,7 @@ async def telegram_webhook(bot_id: int, request: Request):
     sender = message.get("from") or {}
     if not text_value.startswith("/") or not chat.get("id"):
         return {"ok": True}
-    match = re.match(r"^/([a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\\s|$)", text_value)
+    match = re.match(r"^/([a-zA-Z0-9_]+)(?:@[A-Za-z0-9_]+)?(?:\s|$)", text_value)
     if not match:
         return {"ok": True}
     name = match.group(1).lower()
